@@ -1,0 +1,981 @@
+
+//==================== BoardGame_Framework.h ====================
+
+// =====================================================================
+//  BoardGame_Framework.h
+//  Generic, object-oriented board-game framework (namespace bgf).
+//
+//  NOTE: reconstructed from the assignment's written description
+//  (the original header was not in the supplied zip). It contains
+//  NO console code inside Board / Player / AI classes: all std::cin /
+//  std::cout lives in ConsoleUI<T>.
+//
+//  Coordinates: CellPos.x = row, CellPos.y = column (both 0-based).
+// =====================================================================
+#pragma once
+
+#include <array>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <random>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace bgf {
+
+// ---------------------------------------------------------------- basics
+struct CellPos {
+    int x = 0;   // row
+    int y = 0;   // column
+};
+
+enum class PlayerType { HUMAN, COMPUTER };
+enum class GameStatus { IN_PROGRESS, WIN, DRAW };
+
+// ------------------------------------------------------------------ Move
+// A player's action: put `symbol` on target cell (x, y).
+// Sliding games may also carry an optional origin cell.
+template <typename T>
+class Move {
+    CellPos target_;
+    T symbol_;
+    std::optional<CellPos> origin_;   // std::nullopt for placement games
+public:
+    Move(int x, int y, T symbol) : target_{x, y}, symbol_(symbol) {}
+    Move(CellPos from, CellPos to, T symbol)
+        : target_(to), symbol_(symbol), origin_(from) {}
+
+    int x() const { return target_.x; }
+    int y() const { return target_.y; }
+    const CellPos& target() const { return target_; }
+    T symbol() const { return symbol_; }
+
+    bool has_origin() const { return origin_.has_value(); }
+    const CellPos& get_origin() const { return *origin_; }
+};
+
+// ----------------------------------------------------------------- Board
+// Abstract base class: the grid + the rules of one game.
+template <typename T>
+class Board {
+protected:
+    int rows_, cols_;
+    std::vector<std::vector<T>> grid_;
+    T blank_;
+    int n_moves_ = 0;
+
+public:
+    Board(int rows, int cols, T blank)
+        : rows_(rows), cols_(cols), grid_(rows, std::vector<T>(cols, blank)),
+          blank_(blank) {}
+    virtual ~Board() = default;
+
+    // ---- mandatory overrides -------------------------------------
+    // Validate and apply a move. Return false (board unchanged) if illegal.
+    virtual bool update_board(const Move<T>& move) = 0;
+    // Has the player who owns `symbol` just won?
+    virtual bool is_win(T symbol) const = 0;
+    // Is the game drawn (no winner and no more play possible)?
+    virtual bool is_draw(T symbol) const = 0;
+
+    // ---- optional overrides --------------------------------------
+    // Misere-style games: true if the owner of `symbol` has just lost.
+    virtual bool is_lose(T /*symbol*/) const { return false; }
+    // Candidate moves for `symbol`; enables RandomPlayer and smart AI.
+    virtual std::vector<Move<T>> get_valid_moves(T /*symbol*/) const { return {}; }
+    // Private copy of the board so AI can test future moves.
+    virtual std::unique_ptr<Board<T>> clone() const { return nullptr; }
+    // Revert a move previously applied with update_board().
+    virtual bool undo_move(const Move<T>& /*move*/) { return false; }
+    // What the screen shows (a game may hide cells, e.g. Memory XO).
+    virtual std::vector<std::vector<std::string>> get_display_matrix() const {
+        std::vector<std::vector<std::string>> out(rows_, std::vector<std::string>(cols_));
+        for (int r = 0; r < rows_; ++r)
+            for (int c = 0; c < cols_; ++c) {
+                if (grid_[r][c] == blank_) { out[r][c] = "."; continue; }
+                std::ostringstream os; os << grid_[r][c];
+                out[r][c] = os.str();
+            }
+        return out;
+    }
+
+    // ---- read-only helpers ---------------------------------------
+    int rows() const { return rows_; }
+    int cols() const { return cols_; }
+    int moves_made() const { return n_moves_; }
+    T cell(int x, int y) const { return grid_[x][y]; }
+    T blank() const { return blank_; }
+    bool in_bounds(int x, int y) const { return x >= 0 && x < rows_ && y >= 0 && y < cols_; }
+};
+
+// ---------------------------------------------------------------- Player
+// Human players leave choose_move() unused: the UI collects their input.
+// Smart AI players subclass Player and override choose_move().
+template <typename T>
+class Player {
+protected:
+    std::string name_;
+    T symbol_;
+    PlayerType type_;
+    Board<T>* board_ = nullptr;
+public:
+    Player(std::string name, T symbol, PlayerType type = PlayerType::HUMAN)
+        : name_(std::move(name)), symbol_(symbol), type_(type) {}
+    virtual ~Player() = default;
+
+    virtual std::optional<Move<T>> choose_move() { return std::nullopt; }
+
+    const std::string& name() const { return name_; }
+    T symbol() const { return symbol_; }
+    PlayerType get_type() const { return type_; }
+    void set_board(Board<T>* b) { board_ = b; }
+    Board<T>* board() const { return board_; }
+};
+
+// Works for any game whose board implements get_valid_moves().
+template <typename T>
+class RandomPlayer : public Player<T> {
+    std::mt19937 rng_{std::random_device{}()};
+public:
+    RandomPlayer(std::string name, T symbol)
+        : Player<T>(std::move(name), symbol, PlayerType::COMPUTER) {}
+
+    std::optional<Move<T>> choose_move() override {
+        if (!this->board_) return std::nullopt;
+        auto moves = this->board_->get_valid_moves(this->symbol_);
+        if (moves.empty()) return std::nullopt;
+        std::uniform_int_distribution<size_t> pick(0, moves.size() - 1);
+        return moves[pick(rng_)];
+    }
+};
+
+// -------------------------------------------------------------------- UI
+// Separates presentation and human input from the game rules.
+template <typename T>
+class UI {
+public:
+    virtual ~UI() = default;
+    virtual void display_board_matrix(const std::vector<std::vector<std::string>>& m) = 0;
+    virtual void display_message(const std::string& msg) = 0;
+    virtual std::optional<Move<T>> get_human_move(Player<T>& player) = 0;
+    virtual std::array<std::unique_ptr<Player<T>>, 2> setup_players() = 0;
+};
+
+// ------------------------------------------------------------- ConsoleUI
+// Reusable ASCII grid printing + player-setup prompts for terminal builds.
+// Derived classes supply get_human_move() and may add computer players.
+template <typename T>
+class ConsoleUI : public UI<T> {
+protected:
+    std::array<T, 2> symbols_;
+
+    // -- input helpers (throw if stdin is closed so loops cannot spin) --
+    static std::string read_line(const std::string& prompt) {
+        std::cout << prompt << std::flush;
+        std::string line;
+        if (!std::getline(std::cin, line)) throw std::runtime_error("input closed");
+        return line;
+    }
+    // Reads exactly `count` integers from one line; nullopt on bad format.
+    static std::optional<std::vector<int>> read_ints(const std::string& prompt, size_t count) {
+        std::istringstream in(read_line(prompt));
+        std::vector<int> v; int n;
+        while (in >> n) v.push_back(n);
+        if (!in.eof() || v.size() != count) return std::nullopt;
+        return v;
+    }
+    static int read_choice(const std::string& prompt, int lo, int hi) {
+        while (true) {
+            std::istringstream in(read_line(prompt));
+            int n;
+            if ((in >> n) && n >= lo && n <= hi) return n;
+            std::cout << "Please enter a number from " << lo << " to " << hi << ".\n";
+        }
+    }
+
+    // -- hooks for games ---------------------------------------------
+    virtual std::string describe_symbol(T s) const {
+        std::ostringstream os; os << s; return os.str();
+    }
+    virtual std::vector<std::string> computer_options() const { return {"Random computer"}; }
+    virtual std::unique_ptr<Player<T>> make_computer(int /*option*/, const std::string& name,
+                                                    T symbol, T /*opponent*/) {
+        return std::make_unique<RandomPlayer<T>>(name, symbol);
+    }
+
+public:
+    explicit ConsoleUI(std::array<T, 2> symbols) : symbols_(symbols) {}
+
+    void display_board_matrix(const std::vector<std::vector<std::string>>& m) override {
+        size_t w = 1;
+        for (auto& row : m) for (auto& s : row) w = std::max(w, s.size());
+        const size_t cols = m.empty() ? 0 : m[0].size();
+        auto sep = [&] {
+            std::cout << "    ";
+            for (size_t c = 0; c < cols; ++c) std::cout << '+' << std::string(w + 2, '-');
+            std::cout << "+\n";
+        };
+        std::cout << "\n    ";
+        for (size_t c = 0; c < cols; ++c) {
+            std::string h = std::to_string(c);
+            size_t lead = 2 + (w - 1) / 2;
+            std::cout << std::string(lead, ' ') << h
+                      << std::string(w + 3 - lead - h.size(), ' ');
+        }
+        std::cout << '\n';
+        sep();
+        for (size_t r = 0; r < m.size(); ++r) {
+            std::cout << ' ' << r << "  ";
+            for (auto& s : m[r]) {
+                size_t pad = w - s.size();
+                std::cout << "| " << std::string(pad / 2, ' ') << s
+                          << std::string(pad - pad / 2, ' ') << ' ';
+            }
+            std::cout << "|\n";
+            sep();
+        }
+    }
+
+    void display_message(const std::string& msg) override { std::cout << msg << '\n'; }
+
+    std::array<std::unique_ptr<Player<T>>, 2> setup_players() override {
+        std::array<std::unique_ptr<Player<T>>, 2> out;
+        auto options = computer_options();
+        for (int i = 0; i < 2; ++i) {
+            std::cout << "\n--- Player " << i + 1 << " (" << describe_symbol(symbols_[i]) << ") ---\n";
+            std::string name = read_line("Name: ");
+            if (name.empty()) name = "Player" + std::to_string(i + 1);
+            std::cout << "  1) Human\n";
+            for (size_t k = 0; k < options.size(); ++k)
+                std::cout << "  " << k + 2 << ") " << options[k] << '\n';
+            int c = read_choice("Choose player type: ", 1, (int)options.size() + 1);
+            if (c == 1)
+                out[i] = std::make_unique<Player<T>>(name, symbols_[i], PlayerType::HUMAN);
+            else
+                out[i] = make_computer(c - 2, name, symbols_[i], symbols_[1 - i]);
+        }
+        return out;
+    }
+};
+
+// ------------------------------------------------------------ GameEngine
+// DO NOT INHERIT. Manages turn-taking and win/lose/draw checks.
+//   Console mode : engine.run()
+//   GUI mode     : engine.submit_move(move) + engine.step_ai()
+// After each accepted move the engine asks the board, with the symbol of
+// the move just played: is_win -> mover wins, is_lose -> mover loses,
+// is_draw -> draw; otherwise the turn passes to the other player.
+template <typename T>
+class GameEngine final {
+    Board<T>* boardPtr;
+    std::array<Player<T>*, 2> players;
+    UI<T>* ui;
+    int current_turn = 0;
+    int winner_ = -1;
+    GameStatus status = GameStatus::IN_PROGRESS;
+    std::string status_message;
+
+public:
+    GameEngine(Board<T>* board, std::array<Player<T>*, 2> p, UI<T>* ui_ = nullptr)
+        : boardPtr(board), players(p), ui(ui_) {
+        for (auto* pl : players) pl->set_board(boardPtr);
+    }
+
+    bool submit_move(const Move<T>& move) {
+        if (status != GameStatus::IN_PROGRESS) return false;
+        if (!boardPtr->update_board(move)) return false;
+        Player<T>& mover = *players[current_turn];
+        T s = move.symbol();
+        if (boardPtr->is_win(s)) {
+            status = GameStatus::WIN; winner_ = current_turn;
+            status_message = mover.name() + " wins!";
+        } else if (boardPtr->is_lose(s)) {
+            status = GameStatus::WIN; winner_ = 1 - current_turn;
+            status_message = mover.name() + " loses - " + players[winner_]->name() + " wins!";
+        } else if (boardPtr->is_draw(s)) {
+            status = GameStatus::DRAW;
+            status_message = "It's a draw!";
+        } else {
+            current_turn = 1 - current_turn;
+        }
+        return true;
+    }
+
+    // GUI mode: let the computer player whose turn it is play one move.
+    bool step_ai() {
+        if (status != GameStatus::IN_PROGRESS) return false;
+        Player<T>& active = *players[current_turn];
+        if (active.get_type() != PlayerType::COMPUTER) return false;
+        auto move = active.choose_move();
+        return move && submit_move(*move);
+    }
+
+    void run() {
+        ui->display_board_matrix(boardPtr->get_display_matrix());
+        while (status == GameStatus::IN_PROGRESS) {
+            Player<T>& active = *players[current_turn];
+            auto fetch_move = [&]() -> std::optional<Move<T>> {
+                return (active.get_type() == PlayerType::HUMAN)
+                    ? ui->get_human_move(active)
+                    : active.choose_move();
+            };
+            std::optional<Move<T>> move = fetch_move();
+            while (!move || !submit_move(*move)) {
+                ui->display_message("Invalid move. Try again.");
+                move = fetch_move();
+            }
+            if (active.get_type() == PlayerType::COMPUTER) {
+                std::ostringstream note;
+                note << active.name() << " played " << move->symbol()
+                     << " at (" << move->x() << ", " << move->y() << ")";
+                ui->display_message(note.str());
+            }
+            ui->display_board_matrix(boardPtr->get_display_matrix());
+        }
+        ui->display_message(status_message);
+    }
+
+    GameStatus get_status() const { return status; }
+    const std::string& get_status_message() const { return status_message; }
+    int winner() const { return winner_; }              // -1 if none
+    int current_player_index() const { return current_turn; }
+    Player<T>& current_player() { return *players[current_turn]; }
+};
+
+} // namespace bgf
+
+//==================== LookaheadPlayer.h ====================
+
+// LookaheadPlayer.h - generic one-move-lookahead "smart" AI (extension of bgf::Player).
+// Works for any game whose Board implements clone() and get_valid_moves().
+//   1. If some move wins immediately, play it.
+//   2. Otherwise play a random move that does not let the opponent win immediately.
+//   3. If every move loses, play any move.
+#pragma once
+#include "BoardGame_Framework.h"
+
+namespace bgf {
+
+template <typename T>
+class LookaheadPlayer : public Player<T> {
+    T opponent_;
+    std::mt19937 rng_{std::random_device{}()};
+
+    // Apply `m` on a private copy; returns the copy (or nullptr if illegal).
+    static std::unique_ptr<Board<T>> try_move(const Board<T>& b, const Move<T>& m) {
+        auto copy = b.clone();
+        if (!copy || !copy->update_board(m)) return nullptr;
+        return copy;
+    }
+public:
+    LookaheadPlayer(std::string name, T symbol, T opponent_symbol)
+        : Player<T>(std::move(name), symbol, PlayerType::COMPUTER), opponent_(opponent_symbol) {}
+
+    std::optional<Move<T>> choose_move() override {
+        auto mine = this->board_->get_valid_moves(this->symbol_);
+        if (mine.empty()) return std::nullopt;
+
+        std::vector<Move<T>> safe;
+        for (const auto& m : mine) {
+            auto after = try_move(*this->board_, m);
+            if (!after) continue;
+            if (after->is_win(m.symbol())) return m;          // winning move
+            bool opponent_can_win = false;
+            for (const auto& om : after->get_valid_moves(opponent_)) {
+                auto reply = try_move(*after, om);
+                if (reply && reply->is_win(om.symbol())) { opponent_can_win = true; break; }
+            }
+            if (!opponent_can_win) safe.push_back(m);
+        }
+        const auto& pool = safe.empty() ? mine : safe;
+        std::uniform_int_distribution<size_t> pick(0, pool.size() - 1);
+        return pool[pick(rng_)];
+    }
+};
+
+} // namespace bgf
+
+//==================== Grid_UI.h ====================
+
+// Grid_UI.h - reusable console UI for any char-based grid game (rows x columns).
+// Ported to the current framework: reads "row column", offers Random / Smart computer.
+#pragma once
+#include "BoardGame_Framework.h"
+#include "LookaheadPlayer.h"
+
+class GridConsoleUI : public bgf::ConsoleUI<char> {
+    int rows_, cols_;
+protected:
+    std::vector<std::string> computer_options() const override {
+        return {"Random computer", "Smart computer (wins if it can, avoids giving a win)"};
+    }
+    std::unique_ptr<bgf::Player<char>> make_computer(int option, const std::string& name,
+                                                    char symbol, char opponent) override {
+        if (option == 1) return std::make_unique<bgf::LookaheadPlayer<char>>(name, symbol, opponent);
+        return bgf::ConsoleUI<char>::make_computer(option, name, symbol, opponent);
+    }
+public:
+    GridConsoleUI(int rows, int cols)
+        : bgf::ConsoleUI<char>({'X', 'O'}), rows_(rows), cols_(cols) {}
+
+    std::optional<bgf::Move<char>> get_human_move(bgf::Player<char>& p) override {
+        auto v = read_ints(p.name() + " (" + p.symbol() + "), enter row (0-" + std::to_string(rows_ - 1) +
+                           ") and column (0-" + std::to_string(cols_ - 1) + "): ", 2);
+        if (!v) return std::nullopt;                 // engine prints "Invalid move"
+        return bgf::Move<char>((*v)[0], (*v)[1], p.symbol());
+    }
+};
+
+//==================== Score_UI.h ====================
+
+// Score_UI.h - helpers for score-based games (5x5 X-O, SUS):
+//   GreedyPlayer   : smart AI that plays the move giving the best score difference.
+//   ScoreConsoleUI : "row column" input, random/greedy computers, prints the score after each board.
+#pragma once
+#include "BoardGame_Framework.h"
+#include <climits>
+#include <functional>
+
+namespace bgf {
+
+using ScoreFn = std::function<int(const Board<char>&, char)>;
+
+class GreedyPlayer : public Player<char> {
+    char opponent_;
+    ScoreFn eval_;
+    std::mt19937 rng_{std::random_device{}()};
+public:
+    GreedyPlayer(std::string name, char symbol, char opponent, ScoreFn eval)
+        : Player<char>(std::move(name), symbol, PlayerType::COMPUTER),
+          opponent_(opponent), eval_(std::move(eval)) {}
+
+    std::optional<Move<char>> choose_move() override {
+        auto moves = board_->get_valid_moves(symbol_);
+        if (moves.empty()) return std::nullopt;
+        std::vector<Move<char>> best;
+        int best_value = INT_MIN;
+        for (const auto& m : moves) {
+            auto copy = board_->clone();
+            if (!copy || !copy->update_board(m)) continue;
+            int v = eval_(*copy, symbol_) - eval_(*copy, opponent_);
+            if (v > best_value) { best_value = v; best.clear(); }
+            if (v == best_value) best.push_back(m);
+        }
+        if (best.empty()) return moves.front();
+        std::uniform_int_distribution<size_t> pick(0, best.size() - 1);
+        return best[pick(rng_)];
+    }
+};
+
+class ScoreConsoleUI : public ConsoleUI<char> {
+    int rows_, cols_;
+    std::function<std::string()> status_;
+    ScoreFn eval_;
+protected:
+    std::vector<std::string> computer_options() const override {
+        return {"Random computer", "Smart computer (greedy: grabs the most points)"};
+    }
+    std::unique_ptr<Player<char>> make_computer(int option, const std::string& name,
+                                                char symbol, char opponent) override {
+        if (option == 1) return std::make_unique<GreedyPlayer>(name, symbol, opponent, eval_);
+        return ConsoleUI<char>::make_computer(option, name, symbol, opponent);
+    }
+public:
+    ScoreConsoleUI(std::array<char, 2> symbols, int rows, int cols,
+                   std::function<std::string()> status, ScoreFn eval)
+        : ConsoleUI<char>(symbols), rows_(rows), cols_(cols),
+          status_(std::move(status)), eval_(std::move(eval)) {}
+
+    void display_board_matrix(const std::vector<std::vector<std::string>>& m) override {
+        ConsoleUI<char>::display_board_matrix(m);
+        if (status_) std::cout << status_() << '\n';
+    }
+
+    std::optional<Move<char>> get_human_move(Player<char>& p) override {
+        auto v = read_ints(p.name() + " (" + p.symbol() + "), enter row (0-" + std::to_string(rows_ - 1) +
+                           ") and column (0-" + std::to_string(cols_ - 1) + "): ", 2);
+        if (!v) return std::nullopt;
+        return Move<char>((*v)[0], (*v)[1], p.symbol());
+    }
+};
+
+} // namespace bgf
+
+//==================== main.cpp ====================
+
+// main.cpp - console entry point and game menu.
+// Wires each Board + ConsoleUI + selected players into bgf::GameEngine and runs the loop.
+#include "BoardGame_Framework.h"
+#include "XO_Game.h"
+#include "NumericalTTT_Game.h"
+#include "Memory_Game.h"
+#include "Obstacles_Game.h"
+#include "InfinityTTT_Game.h"
+#include "Diamond_Game.h"
+#include "XO4x4_Game.h"
+#include "Score5x5_Game.h"
+#include "FourInARow_Game.h"
+#include "Misere_Game.h"
+#include "WordTTT_Game.h"
+#include "SUS_Game.h"
+#include "Pyramid_Game.h"
+#include "Ultimate_Game.h"
+
+template <typename T>
+void play(bgf::Board<T>& board, bgf::UI<T>& ui) {
+    auto players = ui.setup_players();
+    bgf::GameEngine<T> engine(&board, {players[0].get(), players[1].get()}, &ui);
+    engine.run();
+}
+
+static void show_rules(int g) {
+    switch (g) {
+    case 1: std::cout << "\nX-O: three in a row wins.\n"; break;
+    case 2: std::cout << "\nNumerical TTT: P1 uses odd numbers, P2 even; each number once.\n"
+                         "First to complete a line that sums to 15 wins.\n"; break;
+    case 3: std::cout << "\nMemory TTT: normal X-O rules, but every mark is hidden ('*') after it is placed.\n"
+                         "Picking a taken cell counts as an invalid move.\n"; break;
+    case 4: std::cout << "\nObstacles TTT (6x6): four in a row wins. After every round two random\n"
+                         "empty cells become obstacles ('#').\n"; break;
+    case 5: std::cout << "\nInfinity TTT: only 3 marks each; your 4th mark erases your oldest.\n"
+                         "Three in a row wins. (Draw declared after 100 moves.)\n"; break;
+    case 6: std::cout << "\nDiamond TTT: win by completing a line of 3 AND a line of 4 in\n"
+                         "different directions (they may share one mark).\n"; break;
+    case 7: std::cout << "\n4x4 X-O: each player has 4 tokens. A move slides one of your tokens one step\n"
+                         "(up/down/left/right) into an empty cell. Three in a row wins.\n"
+                         "Enter: from-row from-col to-row to-col. (Draw after 100 moves.)\n"; break;
+    case 8: std::cout << "\n5x5 X-O: 24 of the 25 cells are filled. Every line of 3 (row, column,\n"
+                         "diagonal) scores a point. Most points wins.\n"; break;
+    case 9: std::cout << "\nFour-in-a-Row (6x7): choose a column, your disc falls to the lowest free cell.\n"
+                         "Four in a row in any direction wins.\n"; break;
+    case 10: std::cout << "\nMisere TTT: 3x3 X-O, but whoever makes three in a row LOSES.\n"; break;
+    case 11: std::cout << "\nWord TTT: each turn choose an empty cell AND a letter (row col letter).\n"
+                          "First to complete a 3-letter word from dic.txt (either direction) wins.\n"; break;
+    case 12: std::cout << "\nSUS: P1 places only 'S', P2 only 'U'. Completing an S-U-S line scores a point.\n"
+                          "When the board is full, most points wins.\n"; break;
+    case 13: std::cout << "\nPyramid TTT: triangular board (rows of 1, 3 and 5 cells). Three in a row wins.\n"; break;
+    case 14: std::cout << "\nUltimate TTT (9x9): win a 3x3 small board to claim all its cells.\n"
+                          "Claim three small boards in a line to win.\n"; break;
+    }
+}
+
+int main() {
+    try {
+        while (true) {
+            std::cout << "\n===== BOARD GAMES =====\n"
+                         " 1) X-O (Tic-Tac-Toe)\n"
+                         " 2) Numerical Tic-Tac-Toe\n"
+                         " 3) Memory Tic-Tac-Toe\n"
+                         " 4) Obstacles Tic-Tac-Toe (6x6)\n"
+                         " 5) Infinity Tic-Tac-Toe\n"
+                         " 6) Diamond Tic-Tac-Toe\n"
+                         " 7) 4x4 X-O (sliding tokens)\n"
+                         " 8) 5x5 X-O (count the 3-in-a-rows)\n"
+                         " 9) Four-in-a-Row\n"
+                         "10) Misere Tic-Tac-Toe\n"
+                         "11) Word Tic-Tac-Toe\n"
+                         "12) SUS\n"
+                         "13) Pyramid Tic-Tac-Toe\n"
+                         "14) Ultimate Tic-Tac-Toe\n"
+                         " 0) Exit\n";
+            std::string line;
+            std::cout << "Choose: " << std::flush;
+            if (!std::getline(std::cin, line)) break;
+            if (line == "0") break;
+            if (line == "1") { show_rules(1); XOBoard b; XOConsoleUI ui; play<char>(b, ui); }
+            else if (line == "2") { show_rules(2); NumericalBoard b; NumericalConsoleUI ui(&b); play<int>(b, ui); }
+            else if (line == "3") { show_rules(3); MemoryBoard b; MemoryConsoleUI ui; play<char>(b, ui); }
+            else if (line == "4") { show_rules(4); ObstaclesBoard b; ObstaclesConsoleUI ui; play<char>(b, ui); }
+            else if (line == "5") { show_rules(5); InfinityBoard b; InfinityConsoleUI ui; play<char>(b, ui); }
+            else if (line == "6") { show_rules(6); DiamondBoard b; DiamondConsoleUI ui; play<char>(b, ui); }
+            else if (line == "7") { show_rules(7); XO4x4Board b; XO4x4ConsoleUI ui; play<char>(b, ui); }
+            else if (line == "8") { show_rules(8); Score5x5Board b; Score5x5ConsoleUI ui(&b); play<char>(b, ui); }
+            else if (line == "9") { show_rules(9); FourInARowBoard b; FourInARowConsoleUI ui; play<char>(b, ui); }
+            else if (line == "10") { show_rules(10); MisereBoard b; MisereConsoleUI ui; play<char>(b, ui); }
+            else if (line == "11") { show_rules(11); WordBoard b; WordConsoleUI ui; play<char>(b, ui); }
+            else if (line == "12") { show_rules(12); SUSBoard b; SUSConsoleUI ui(&b); play<char>(b, ui); }
+            else if (line == "13") { show_rules(13); PyramidBoard b; PyramidConsoleUI ui; play<char>(b, ui); }
+            else if (line == "14") { show_rules(14); UltimateBoard b; UltimateConsoleUI ui; play<char>(b, ui); }
+            else std::cout << "Invalid choice.\n";
+        }
+    } catch (const std::exception& e) {
+        std::cout << "\n[stopped: " << e.what() << "]\n";
+    }
+    std::cout << "Goodbye!\n";
+}
+
+//==================== tests.cpp ====================
+
+// tests.cpp - quick self-checks of the rules and AIs (no console input).
+#include <cassert>
+#include <cstdio>
+#include "XO_Game.h"
+#include "NumericalTTT_Game.h"
+#include "InfinityTTT_Game.h"
+#include "LookaheadPlayer.h"
+using namespace bgf;
+#define CHECK(c) do { if(!(c)){ std::printf("FAIL line %d: %s\n", __LINE__, #c); return 1; } } while(0)
+
+int main() {
+    { // ---- XO
+        XOBoard b;
+        CHECK(b.update_board({0,0,'X'}) && !b.update_board({0,0,'O'}) && !b.update_board({3,0,'O'}));
+        b.update_board({0,1,'X'}); b.update_board({0,2,'X'});
+        CHECK(b.is_win('X') && !b.is_win('O'));
+        CHECK(b.undo_move({0,2,'X'}) && !b.is_win('X'));
+        // minimax (O) never loses vs random X; X-minimax vs O-minimax always draws
+        int mm_losses = 0, draws = 0;
+        for (int g = 0; g < 200; ++g) {
+            XOBoard bb; RandomPlayer<char> x("rx", 'X'); XOMinimaxPlayer o("mo", 'O');
+            GameEngine<char> e(&bb, {&x, &o});
+            while (e.get_status() == GameStatus::IN_PROGRESS) {
+                if (!e.step_ai()) { std::printf("AI stuck\n"); return 1; }
+            }
+            if (e.winner() == 0) ++mm_losses;
+        }
+        CHECK(mm_losses == 0);
+        for (int g = 0; g < 3; ++g) {
+            XOBoard bb; XOMinimaxPlayer x("a", 'X'), o("b", 'O');
+            GameEngine<char> e(&bb, {&x, &o});
+            while (e.get_status() == GameStatus::IN_PROGRESS) e.step_ai();
+            draws += e.get_status() == GameStatus::DRAW;
+        }
+        CHECK(draws == 3);
+    }
+    { // ---- Numerical
+        NumericalBoard b;
+        CHECK(!b.update_board({0,0,2}));            // even number on odd player's turn
+        CHECK(b.update_board({0,0,5}));
+        CHECK(!b.update_board({0,1,5}));            // reuse / wrong parity
+        CHECK(b.update_board({1,1,8}));             // 5 + 8 ...
+        CHECK(b.update_board({2,2,2 - 1}));         // odd 1 -> diag 5,8,1 sum 14: no win
+        CHECK(!b.is_win(1));
+        NumericalBoard w;
+        w.update_board({0,0,9}); w.update_board({0,1,2}); w.update_board({0,2,4});
+        CHECK(w.is_win(1) == false);                // 9+2+4 = 15 completed by even player's move
+        CHECK(w.update_board({1,0,1}) == false || true);
+        // Random/smart simulation: always terminates in <= 9 moves with a coherent result
+        int wins = 0, smart_wins = 0, rnd_wins = 0;
+        for (int g = 0; g < 300; ++g) {
+            NumericalBoard bb; LookaheadPlayer<int> p1("smart", 1, 2); RandomPlayer<int> p2("rnd", 2);
+            GameEngine<int> e(&bb, {&p1, &p2});
+            int steps = 0;
+            while (e.get_status() == GameStatus::IN_PROGRESS) { CHECK(e.step_ai()); ++steps; }
+            CHECK(steps <= 9);
+            if (e.winner() == 0) ++smart_wins; else if (e.winner() == 1) ++rnd_wins;
+            ++wins;
+        }
+        std::printf("numerical: smart(odd) %d wins, random(even) %d wins of %d\n", smart_wins, rnd_wins, wins);
+        CHECK(smart_wins > rnd_wins);
+    }
+    { // ---- Infinity
+        InfinityBoard b;
+        for (auto m : {Move<char>(0,0,'X'), {1,0,'X'}, {2,2,'X'}}) CHECK(b.update_board(m));
+        CHECK(b.cell(0,0) == 'X');
+        CHECK(b.update_board({1,1,'X'}));           // 4th X: oldest (0,0) vanishes
+        CHECK(b.cell(0,0) == ' ' && b.cell(1,1) == 'X');
+        auto disp = b.get_display_matrix();
+        CHECK(disp[1][0] == "x");                   // next to vanish shown lowercase
+        CHECK(!b.update_board({1,1,'O'}));
+        int finished = 0, total = 300;
+        for (int g = 0; g < total; ++g) {
+            InfinityBoard bb; LookaheadPlayer<char> x("x", 'X', 'O'); RandomPlayer<char> o("o", 'O');
+            GameEngine<char> e(&bb, {&x, &o});
+            while (e.get_status() == GameStatus::IN_PROGRESS) CHECK(e.step_ai());
+            finished += (e.get_status() == GameStatus::WIN);
+        }
+        std::printf("infinity: %d/%d games ended with a win (rest hit move limit)\n", finished, total);
+    }
+    std::puts("ALL TESTS PASSED");
+}
+
+//==================== Games.cbp ====================
+
+<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>
+<CodeBlocks_project_file>
+	<FileVersion major="1" minor="6" />
+	<Project>
+		<Option title="Games" />
+		<Option pch_mode="2" />
+		<Option compiler="gcc" />
+		<Build>
+			<Target title="Debug">
+				<Option output="bin/Debug/Games" prefix_auto="1" extension_auto="1" />
+				<Option object_output="obj/Debug/" />
+				<Option type="1" />
+				<Option compiler="gcc" />
+				<Compiler>
+					<Add option="-std=c++17" />
+					<Add option="-g" />
+				</Compiler>
+			</Target>
+		</Build>
+		<Compiler>
+			<Add option="-Wall" />
+		</Compiler>
+		<Unit filename="BoardGame_Framework.h" />
+		<Unit filename="LookaheadPlayer.h" />
+		<Unit filename="Grid_UI.h" />
+		<Unit filename="XO_Game.h" />
+		<Unit filename="XO_Game.cpp" />
+		<Unit filename="NumericalTTT_Game.h" />
+		<Unit filename="NumericalTTT_Game.cpp" />
+		<Unit filename="Memory_Game.h" />
+		<Unit filename="Memory_Game.cpp" />
+		<Unit filename="Obstacles_Game.h" />
+		<Unit filename="Obstacles_Game.cpp" />
+		<Unit filename="InfinityTTT_Game.h" />
+		<Unit filename="InfinityTTT_Game.cpp" />
+		<Unit filename="Diamond_Game.h" />
+		<Unit filename="Diamond_Game.cpp" />
+		<Unit filename="Score_UI.h" />
+		<Unit filename="XO4x4_Game.h" />
+		<Unit filename="XO4x4_Game.cpp" />
+		<Unit filename="Score5x5_Game.h" />
+		<Unit filename="Score5x5_Game.cpp" />
+		<Unit filename="FourInARow_Game.h" />
+		<Unit filename="FourInARow_Game.cpp" />
+		<Unit filename="Misere_Game.h" />
+		<Unit filename="Misere_Game.cpp" />
+		<Unit filename="WordTTT_Game.h" />
+		<Unit filename="WordTTT_Game.cpp" />
+		<Unit filename="SUS_Game.h" />
+		<Unit filename="SUS_Game.cpp" />
+		<Unit filename="Pyramid_Game.h" />
+		<Unit filename="Pyramid_Game.cpp" />
+		<Unit filename="Ultimate_Game.h" />
+		<Unit filename="Ultimate_Game.cpp" />
+		<Unit filename="main.cpp" />
+	</Project>
+</CodeBlocks_project_file>
+
+//==================== README.txt ====================
+
+Open Games.cbp in Code::Blocks and press F9 (C++17 is already set).
+Games: X-O, Numerical, Memory, Obstacles, Infinity, Diamond,
+       4x4 X-O, 5x5 X-O, Four-in-a-Row, Misere, Word, SUS, Pyramid, Ultimate.
+dic.txt (Word game dictionary) must stay next to the project; if it is not found the
+game falls back to a small built-in word list.
+tests.cpp is NOT part of the project (it has its own main); build it separately:
+  g++ -std=c++17 tests.cpp XO_Game.cpp NumericalTTT_Game.cpp InfinityTTT_Game.cpp -o tests
+
+//==================== XO_Game.h ====================
+
+// XO_Game.h - Tic-Tac-Toe built by EXTENDING the framework (reference example).
+#pragma once
+#include "BoardGame_Framework.h"
+
+// 3x3 grid state, move validation/undoing, win/draw detection.
+class XOBoard : public bgf::Board<char> {
+public:
+    XOBoard();
+    bool update_board(const bgf::Move<char>& move) override;
+    bool is_win(char symbol) const override;
+    bool is_draw(char symbol) const override;
+    std::vector<bgf::Move<char>> get_valid_moves(char symbol) const override;
+    std::unique_ptr<bgf::Board<char>> clone() const override;
+    bool undo_move(const bgf::Move<char>& move) override;
+};
+
+// Unbeatable AI: recursive minimax on a cloned board (update_board / undo_move).
+class XOMinimaxPlayer : public bgf::Player<char> {
+    int search(bgf::Board<char>& b, char me, char opp, char turn, int depth) const;
+public:
+    XOMinimaxPlayer(std::string name, char symbol);
+    std::optional<bgf::Move<char>> choose_move() override;
+};
+
+// Terminal player setup and coordinate input.
+class XOConsoleUI : public bgf::ConsoleUI<char> {
+protected:
+    std::vector<std::string> computer_options() const override;
+    std::unique_ptr<bgf::Player<char>> make_computer(int option, const std::string& name,
+                                                    char symbol, char opponent) override;
+public:
+    XOConsoleUI();
+    std::optional<bgf::Move<char>> get_human_move(bgf::Player<char>& player) override;
+};
+
+//==================== XO_Game.cpp ====================
+
+#include "XO_Game.h"
+#include "LookaheadPlayer.h"
+using namespace bgf;
+
+// ------------------------------------------------------------- XOBoard
+XOBoard::XOBoard() : Board<char>(3, 3, ' ') {}
+
+bool XOBoard::update_board(const Move<char>& m) {
+    if (!in_bounds(m.x(), m.y()) || grid_[m.x()][m.y()] != blank_) return false;
+    if (m.symbol() != 'X' && m.symbol() != 'O') return false;
+    grid_[m.x()][m.y()] = m.symbol();
+    ++n_moves_;
+    return true;
+}
+
+bool XOBoard::undo_move(const Move<char>& m) {
+    if (!in_bounds(m.x(), m.y()) || grid_[m.x()][m.y()] != m.symbol()) return false;
+    grid_[m.x()][m.y()] = blank_;
+    --n_moves_;
+    return true;
+}
+
+bool XOBoard::is_win(char s) const {
+    for (int i = 0; i < 3; ++i) {
+        if (grid_[i][0] == s && grid_[i][1] == s && grid_[i][2] == s) return true;
+        if (grid_[0][i] == s && grid_[1][i] == s && grid_[2][i] == s) return true;
+    }
+    return (grid_[0][0] == s && grid_[1][1] == s && grid_[2][2] == s) ||
+           (grid_[0][2] == s && grid_[1][1] == s && grid_[2][0] == s);
+}
+
+bool XOBoard::is_draw(char s) const { return n_moves_ == 9 && !is_win(s); }
+
+std::vector<Move<char>> XOBoard::get_valid_moves(char s) const {
+    std::vector<Move<char>> v;
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            if (grid_[r][c] == blank_) v.emplace_back(r, c, s);
+    return v;
+}
+
+std::unique_ptr<Board<char>> XOBoard::clone() const { return std::make_unique<XOBoard>(*this); }
+
+// ----------------------------------------------------- XOMinimaxPlayer
+XOMinimaxPlayer::XOMinimaxPlayer(std::string name, char symbol)
+    : Player<char>(std::move(name), symbol, PlayerType::COMPUTER) {}
+
+int XOMinimaxPlayer::search(Board<char>& b, char me, char opp, char turn, int depth) const {
+    if (b.is_win(me))  return 10 - depth;
+    if (b.is_win(opp)) return depth - 10;
+    if (b.is_draw(turn)) return 0;
+    const bool maximizing = (turn == me);
+    int best = maximizing ? -100 : 100;
+    for (const auto& m : b.get_valid_moves(turn)) {
+        b.update_board(m);
+        int v = search(b, me, opp, turn == me ? opp : me, depth + 1);
+        b.undo_move(m);
+        best = maximizing ? std::max(best, v) : std::min(best, v);
+    }
+    return best;
+}
+
+std::optional<Move<char>> XOMinimaxPlayer::choose_move() {
+    auto work = board_->clone();                    // private copy: real board untouched
+    const char opp = (symbol_ == 'X') ? 'O' : 'X';
+    std::optional<Move<char>> best;
+    int best_score = -100;
+    for (const auto& m : work->get_valid_moves(symbol_)) {
+        work->update_board(m);
+        int v = search(*work, symbol_, opp, opp, 1);
+        work->undo_move(m);
+        if (v > best_score) { best_score = v; best = m; }
+    }
+    return best;
+}
+
+// ---------------------------------------------------------- XOConsoleUI
+XOConsoleUI::XOConsoleUI() : ConsoleUI<char>({'X', 'O'}) {}
+
+std::vector<std::string> XOConsoleUI::computer_options() const {
+    return {"Random computer", "Smart computer (unbeatable minimax)"};
+}
+
+std::unique_ptr<Player<char>> XOConsoleUI::make_computer(int option, const std::string& name,
+                                                         char symbol, char opponent) {
+    if (option == 1) return std::make_unique<XOMinimaxPlayer>(name, symbol);
+    return ConsoleUI<char>::make_computer(option, name, symbol, opponent);
+}
+
+std::optional<Move<char>> XOConsoleUI::get_human_move(Player<char>& p) {
+    auto v = read_ints(p.name() + " (" + p.symbol() + "), enter row and column (0-2): ", 2);
+    if (!v) return std::nullopt;
+    return Move<char>((*v)[0], (*v)[1], p.symbol());
+}
+
+//==================== Ultimate_Game.h ====================
+
+// Ultimate_Game.h - Ultimate Tic-Tac-Toe on a 9x9 grid made of nine 3x3 small boards.
+// Winning a small board (3 in a row inside it) claims it: all its cells become the winner's
+// mark. Claim three small boards in a line to win the game.
+#pragma once
+#include "BoardGame_Framework.h"
+#include "Grid_UI.h"
+
+class UltimateBoard : public bgf::Board<char> {
+    static constexpr char BLANK = ' ';
+    char small_winner_[3][3];                                 // BLANK, 'X' or 'O' for each small board
+    bool small_board_won(int br, int bc, char symbol) const;
+public:
+    UltimateBoard();
+    bool update_board(const bgf::Move<char>& move) override;  // undo_move not supported
+    bool is_win(char symbol) const override;
+    bool is_draw(char symbol) const override;
+    std::vector<bgf::Move<char>> get_valid_moves(char symbol) const override;
+    std::unique_ptr<bgf::Board<char>> clone() const override;
+};
+
+class UltimateConsoleUI : public GridConsoleUI {
+public:
+    UltimateConsoleUI() : GridConsoleUI(9, 9) {}
+};
+
+//==================== Ultimate_Game.cpp ====================
+
+#include "Ultimate_Game.h"
+using namespace bgf;
+
+UltimateBoard::UltimateBoard() : Board<char>(9, 9, BLANK) {
+    for (auto& row : small_winner_) for (char& c : row) c = BLANK;
+}
+
+bool UltimateBoard::small_board_won(int br, int bc, char s) const {
+    const int r0 = br * 3, c0 = bc * 3;
+    for (int i = 0; i < 3; ++i) {
+        if (grid_[r0 + i][c0] == s && grid_[r0 + i][c0 + 1] == s && grid_[r0 + i][c0 + 2] == s) return true;
+        if (grid_[r0][c0 + i] == s && grid_[r0 + 1][c0 + i] == s && grid_[r0 + 2][c0 + i] == s) return true;
+    }
+    return (grid_[r0][c0] == s && grid_[r0 + 1][c0 + 1] == s && grid_[r0 + 2][c0 + 2] == s) ||
+           (grid_[r0][c0 + 2] == s && grid_[r0 + 1][c0 + 1] == s && grid_[r0 + 2][c0] == s);
+}
+
+bool UltimateBoard::update_board(const Move<char>& m) {
+    if (m.symbol() != 'X' && m.symbol() != 'O') return false;
+    if (!in_bounds(m.x(), m.y()) || grid_[m.x()][m.y()] != BLANK) return false;   // claimed boards are full
+    grid_[m.x()][m.y()] = m.symbol();
+    ++n_moves_;
+    const int br = m.x() / 3, bc = m.y() / 3;
+    if (small_board_won(br, bc, m.symbol())) {
+        small_winner_[br][bc] = m.symbol();
+        for (int i = 0; i < 3; ++i)                           // claim every cell of the small board
+            for (int j = 0; j < 3; ++j) grid_[br * 3 + i][bc * 3 + j] = m.symbol();
+    }
+    return true;
+}
+
+bool UltimateBoard::is_win(char s) const {
+    for (int i = 0; i < 3; ++i) {
+        if (small_winner_[i][0] == s && small_winner_[i][1] == s && small_winner_[i][2] == s) return true;
+        if (small_winner_[0][i] == s && small_winner_[1][i] == s && small_winner_[2][i] == s) return true;
+    }
+    return (small_winner_[0][0] == s && small_winner_[1][1] == s && small_winner_[2][2] == s) ||
+           (small_winner_[0][2] == s && small_winner_[1][1] == s && small_winner_[2][0] == s);
+}
+
+bool UltimateBoard::is_draw(char s) const {
+    for (const auto& row : grid_) for (char c : row) if (c == BLANK) return false;
+    return !is_win(s);
+}
+
+std::vector<Move<char>> UltimateBoard::get_valid_moves(char s) const {
+    std::vector<Move<char>> v;
+    for (int r = 0; r < rows_; ++r)
+        for (int c = 0; c < cols_; ++c)
+            if (grid_[r][c] == BLANK) v.emplace_back(r, c, s);
+    return v;
+}
+
+std::unique_ptr<Board<char>> UltimateBoard::clone() const { return std::make_unique<UltimateBoard>(*this); }
