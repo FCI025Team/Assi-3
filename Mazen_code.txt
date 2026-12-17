@@ -1,0 +1,390 @@
+
+//==================== Score5x5_Game.h ====================
+
+// Score5x5_Game.h - 5x5 X-O. Players fill 24 of the 25 cells; every line of 3 (row, column,
+// diagonal, overlapping lines all count) scores a point. Most points wins.
+#pragma once
+#include "BoardGame_Framework.h"
+#include "Score_UI.h"
+
+class Score5x5Board : public bgf::Board<char> {
+    static constexpr int TOTAL_MOVES = 24;
+public:
+    Score5x5Board();
+    int score(char symbol) const;                       // number of 3-in-a-row lines of `symbol`
+    bool update_board(const bgf::Move<char>& move) override;
+    bool undo_move(const bgf::Move<char>& move) override;
+    bool is_win(char symbol) const override;
+    bool is_lose(char symbol) const override;
+    bool is_draw(char symbol) const override;
+    std::vector<bgf::Move<char>> get_valid_moves(char symbol) const override;
+    std::unique_ptr<bgf::Board<char>> clone() const override;
+};
+
+class Score5x5ConsoleUI : public bgf::ScoreConsoleUI {
+public:
+    explicit Score5x5ConsoleUI(const Score5x5Board* board);
+};
+
+//==================== Score5x5_Game.cpp ====================
+
+#include "Score5x5_Game.h"
+using namespace bgf;
+
+Score5x5Board::Score5x5Board() : Board<char>(5, 5, ' ') {}
+
+int Score5x5Board::score(char s) const {
+    const int dx[4] = {0, 1, 1, 1}, dy[4] = {1, 0, 1, -1};
+    int count = 0;
+    for (int i = 0; i < rows_; ++i)
+        for (int j = 0; j < cols_; ++j)
+            for (int d = 0; d < 4; ++d) {
+                int k = 0;
+                while (k < 3) {
+                    int x = i + dx[d] * k, y = j + dy[d] * k;
+                    if (!in_bounds(x, y) || grid_[x][y] != s) break;
+                    ++k;
+                }
+                if (k == 3) ++count;
+            }
+    return count;
+}
+
+bool Score5x5Board::update_board(const Move<char>& m) {
+    if (m.symbol() != 'X' && m.symbol() != 'O') return false;
+    if (n_moves_ >= TOTAL_MOVES) return false;
+    if (!in_bounds(m.x(), m.y()) || grid_[m.x()][m.y()] != blank_) return false;
+    grid_[m.x()][m.y()] = m.symbol();
+    ++n_moves_;
+    return true;
+}
+
+bool Score5x5Board::undo_move(const Move<char>& m) {
+    if (!in_bounds(m.x(), m.y()) || grid_[m.x()][m.y()] != m.symbol()) return false;
+    grid_[m.x()][m.y()] = blank_;
+    --n_moves_;
+    return true;
+}
+
+static char other_of(char s) { return s == 'X' ? 'O' : 'X'; }
+
+bool Score5x5Board::is_win(char s) const  { return n_moves_ == TOTAL_MOVES && score(s) > score(other_of(s)); }
+bool Score5x5Board::is_lose(char s) const { return n_moves_ == TOTAL_MOVES && score(s) < score(other_of(s)); }
+bool Score5x5Board::is_draw(char s) const { return n_moves_ == TOTAL_MOVES && score(s) == score(other_of(s)); }
+
+std::vector<Move<char>> Score5x5Board::get_valid_moves(char s) const {
+    std::vector<Move<char>> v;
+    if (n_moves_ >= TOTAL_MOVES) return v;
+    for (int r = 0; r < rows_; ++r)
+        for (int c = 0; c < cols_; ++c)
+            if (grid_[r][c] == blank_) v.emplace_back(r, c, s);
+    return v;
+}
+
+std::unique_ptr<Board<char>> Score5x5Board::clone() const { return std::make_unique<Score5x5Board>(*this); }
+
+Score5x5ConsoleUI::Score5x5ConsoleUI(const Score5x5Board* b)
+    : ScoreConsoleUI({'X', 'O'}, 5, 5,
+          [b] { return "Score  X: " + std::to_string(b->score('X')) + "   O: " + std::to_string(b->score('O')); },
+          [](const Board<char>& bd, char s) { return static_cast<const Score5x5Board&>(bd).score(s); }) {}
+
+//==================== WordTTT_Game.h ====================
+
+// WordTTT_Game.h - Word Tic-Tac-Toe: 3x3, each turn you pick an empty cell AND a letter.
+// The first player to complete a 3-letter word (row, column or diagonal, read in either
+// direction) from dic.txt wins. The move's symbol is the chosen letter.
+#pragma once
+#include "BoardGame_Framework.h"
+#include "LookaheadPlayer.h"
+#include <unordered_set>
+
+class WordBoard : public bgf::Board<char> {
+    static const std::unordered_set<std::string>& dictionary();
+public:
+    WordBoard();
+    bool update_board(const bgf::Move<char>& move) override;
+    bool undo_move(const bgf::Move<char>& move) override;
+    bool is_win(char symbol) const override;                  // symbol is ignored: any word on the board
+    bool is_draw(char symbol) const override;
+    std::vector<bgf::Move<char>> get_valid_moves(char symbol) const override;   // every cell x A-Z
+    std::unique_ptr<bgf::Board<char>> clone() const override;
+};
+
+class WordConsoleUI : public bgf::ConsoleUI<char> {
+protected:
+    std::string describe_symbol(char) const override { return "any letter"; }
+    std::vector<std::string> computer_options() const override;
+    std::unique_ptr<bgf::Player<char>> make_computer(int option, const std::string& name,
+                                                    char symbol, char opponent) override;
+public:
+    WordConsoleUI() : bgf::ConsoleUI<char>({'X', 'O'}) {}
+    std::optional<bgf::Move<char>> get_human_move(bgf::Player<char>& player) override;
+};
+
+//==================== WordTTT_Game.cpp ====================
+
+#include "WordTTT_Game.h"
+#include <algorithm>
+#include <cctype>
+#include <fstream>
+using namespace bgf;
+
+// Loads dic.txt (tries the usual Code::Blocks working directories); falls back to a small
+// built-in list so the game still works if the file cannot be found.
+const std::unordered_set<std::string>& WordBoard::dictionary() {
+    static const std::unordered_set<std::string> words = [] {
+        std::unordered_set<std::string> w;
+        for (const char* path : {"dic.txt", "../dic.txt", "../../dic.txt", "Games/dic.txt", "../Games/dic.txt"}) {
+            std::ifstream in(path);
+            if (!in) continue;
+            std::string s;
+            while (in >> s) {
+                std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)std::toupper(c); });
+                if (s.size() == 3) w.insert(s);
+            }
+            if (!w.empty()) return w;
+        }
+        for (const char* s : {"CAT", "DOG", "SUN", "RUN", "BAT", "HAT", "MAP", "TOP", "BOX", "CUP", "PEN", "BED",
+                              "RED", "TEN", "NET", "SIT", "PIG", "BIG", "FUN", "WIN", "AIR", "ART", "ARE", "EAT",
+                              "TEA", "ICE", "OIL", "OWL", "EGG", "KEY"})
+            w.insert(s);
+        return w;
+    }();
+    return words;
+}
+
+WordBoard::WordBoard() : Board<char>(3, 3, ' ') {}
+
+bool WordBoard::update_board(const Move<char>& m) {
+    if (!std::isalpha(static_cast<unsigned char>(m.symbol()))) return false;
+    if (!in_bounds(m.x(), m.y()) || grid_[m.x()][m.y()] != blank_) return false;
+    grid_[m.x()][m.y()] = (char)std::toupper(static_cast<unsigned char>(m.symbol()));
+    ++n_moves_;
+    return true;
+}
+
+bool WordBoard::undo_move(const Move<char>& m) {
+    if (!in_bounds(m.x(), m.y())) return false;
+    if (grid_[m.x()][m.y()] != (char)std::toupper(static_cast<unsigned char>(m.symbol()))) return false;
+    grid_[m.x()][m.y()] = blank_;
+    --n_moves_;
+    return true;
+}
+
+bool WordBoard::is_win(char) const {
+    static const int lines[8][3][2] = {
+        {{0,0},{0,1},{0,2}}, {{1,0},{1,1},{1,2}}, {{2,0},{2,1},{2,2}},
+        {{0,0},{1,0},{2,0}}, {{0,1},{1,1},{2,1}}, {{0,2},{1,2},{2,2}},
+        {{0,0},{1,1},{2,2}}, {{0,2},{1,1},{2,0}}};
+    const auto& dict = dictionary();
+    for (const auto& line : lines) {
+        std::string w;
+        for (const auto& cell : line) w += grid_[cell[0]][cell[1]];
+        if (w.find(blank_) != std::string::npos) continue;
+        std::string rev(w.rbegin(), w.rend());
+        if (dict.count(w) || dict.count(rev)) return true;
+    }
+    return false;
+}
+
+bool WordBoard::is_draw(char s) const { return n_moves_ == 9 && !is_win(s); }
+
+std::vector<Move<char>> WordBoard::get_valid_moves(char) const {
+    std::vector<Move<char>> v;
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            if (grid_[r][c] == blank_)
+                for (char letter = 'A'; letter <= 'Z'; ++letter) v.emplace_back(r, c, letter);
+    return v;
+}
+
+std::unique_ptr<Board<char>> WordBoard::clone() const { return std::make_unique<WordBoard>(*this); }
+
+std::vector<std::string> WordConsoleUI::computer_options() const {
+    return {"Random computer", "Smart computer (completes a word if it can)"};
+}
+
+std::unique_ptr<Player<char>> WordConsoleUI::make_computer(int option, const std::string& name,
+                                                           char symbol, char opponent) {
+    if (option == 1) return std::make_unique<LookaheadPlayer<char>>(name, symbol, opponent);
+    return ConsoleUI<char>::make_computer(option, name, symbol, opponent);
+}
+
+std::optional<Move<char>> WordConsoleUI::get_human_move(Player<char>& p) {
+    std::istringstream in(read_line(p.name() + ", enter row (0-2), column (0-2) and a letter, e.g. 1 2 A: "));
+    int r, c; char letter;
+    if (!(in >> r >> c >> letter) || !std::isalpha(static_cast<unsigned char>(letter))) return std::nullopt;
+    return Move<char>(r, c, (char)std::toupper(static_cast<unsigned char>(letter)));
+}
+
+//==================== SUS_Game.h ====================
+
+// SUS_Game.h - 3x3 SUS game. Player 1 places only 'S', Player 2 only 'U'. Whoever places the
+// mark that completes an S-U-S line (row, column, diagonal) scores a point. When the board is
+// full the player with more points wins.
+#pragma once
+#include "BoardGame_Framework.h"
+#include "Score_UI.h"
+
+class SUSBoard : public bgf::Board<char> {
+    int scores_[2] = {0, 0};                                  // [0] = S, [1] = U
+    static int idx(char s) { return s == 'S' ? 0 : 1; }
+    int count_sus() const;
+    bool full() const { return n_moves_ == 9; }
+public:
+    SUSBoard();
+    int score(char symbol) const { return scores_[idx(symbol)]; }
+    bool update_board(const bgf::Move<char>& move) override;
+    bool is_win(char symbol) const override;
+    bool is_lose(char symbol) const override;
+    bool is_draw(char symbol) const override;
+    std::vector<bgf::Move<char>> get_valid_moves(char symbol) const override;
+    std::unique_ptr<bgf::Board<char>> clone() const override;
+};
+
+class SUSConsoleUI : public bgf::ScoreConsoleUI {
+public:
+    explicit SUSConsoleUI(const SUSBoard* board);
+};
+
+//==================== SUS_Game.cpp ====================
+
+#include "SUS_Game.h"
+using namespace bgf;
+
+SUSBoard::SUSBoard() : Board<char>(3, 3, ' ') {}
+
+int SUSBoard::count_sus() const {
+    int n = 0;
+    auto sus = [&](int a, int b, int c, int d, int e, int f) {
+        return grid_[a][b] == 'S' && grid_[c][d] == 'U' && grid_[e][f] == 'S';
+    };
+    for (int i = 0; i < 3; ++i) {
+        if (sus(i, 0, i, 1, i, 2)) ++n;
+        if (sus(0, i, 1, i, 2, i)) ++n;
+    }
+    if (sus(0, 0, 1, 1, 2, 2)) ++n;
+    if (sus(0, 2, 1, 1, 2, 0)) ++n;
+    return n;
+}
+
+bool SUSBoard::update_board(const Move<char>& m) {
+    if (m.symbol() != 'S' && m.symbol() != 'U') return false;
+    if (!in_bounds(m.x(), m.y()) || grid_[m.x()][m.y()] != blank_) return false;
+    const int before = count_sus();
+    grid_[m.x()][m.y()] = m.symbol();
+    ++n_moves_;
+    scores_[idx(m.symbol())] += count_sus() - before;         // points go to whoever completes the line
+    return true;
+}
+
+static char other_of(char s) { return s == 'S' ? 'U' : 'S'; }
+
+bool SUSBoard::is_win(char s) const  { return full() && score(s) > score(other_of(s)); }
+bool SUSBoard::is_lose(char s) const { return full() && score(s) < score(other_of(s)); }
+bool SUSBoard::is_draw(char s) const { return full() && score(s) == score(other_of(s)); }
+
+std::vector<Move<char>> SUSBoard::get_valid_moves(char s) const {
+    std::vector<Move<char>> v;
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c)
+            if (grid_[r][c] == blank_) v.emplace_back(r, c, s);
+    return v;
+}
+
+std::unique_ptr<Board<char>> SUSBoard::clone() const { return std::make_unique<SUSBoard>(*this); }
+
+SUSConsoleUI::SUSConsoleUI(const SUSBoard* b)
+    : ScoreConsoleUI({'S', 'U'}, 3, 3,
+          [b] { return "Score  S: " + std::to_string(b->score('S')) + "   U: " + std::to_string(b->score('U')); },
+          [](const Board<char>& bd, char s) { return static_cast<const SUSBoard&>(bd).score(s); }) {}
+
+//==================== Pyramid_Game.h ====================
+
+// Pyramid_Game.h - Pyramid Tic-Tac-Toe: triangular board (1 + 3 + 5 cells) stored in a 3x5 grid.
+// Three in a row wins: a column / diagonal from the top, or three side by side in row 1 or 2.
+#pragma once
+#include "BoardGame_Framework.h"
+#include "Grid_UI.h"
+
+class PyramidBoard : public bgf::Board<char> {
+    static constexpr char BLANK = ' ';
+    static constexpr char OUTSIDE = '.';                      // cells outside the pyramid (never playable)
+    static bool is_playable(int x, int y) { return y < 2 * x + 1; }
+public:
+    PyramidBoard();
+    bool update_board(const bgf::Move<char>& move) override;
+    bool undo_move(const bgf::Move<char>& move) override;
+    bool is_win(char symbol) const override;
+    bool is_draw(char symbol) const override;
+    std::vector<bgf::Move<char>> get_valid_moves(char symbol) const override;
+    std::unique_ptr<bgf::Board<char>> clone() const override;
+    std::vector<std::vector<std::string>> get_display_matrix() const override;
+};
+
+class PyramidConsoleUI : public GridConsoleUI {
+public:
+    PyramidConsoleUI() : GridConsoleUI(3, 5) {}
+};
+
+//==================== Pyramid_Game.cpp ====================
+
+#include "Pyramid_Game.h"
+using namespace bgf;
+
+PyramidBoard::PyramidBoard() : Board<char>(3, 5, BLANK) {
+    for (int i = 0; i < rows_; ++i)
+        for (int j = 0; j < cols_; ++j)
+            if (!is_playable(i, j)) grid_[i][j] = OUTSIDE;
+}
+
+bool PyramidBoard::update_board(const Move<char>& m) {
+    if (m.symbol() != 'X' && m.symbol() != 'O') return false;
+    if (!in_bounds(m.x(), m.y()) || grid_[m.x()][m.y()] != BLANK) return false;   // outside cells rejected too
+    grid_[m.x()][m.y()] = m.symbol();
+    ++n_moves_;
+    return true;
+}
+
+bool PyramidBoard::undo_move(const Move<char>& m) {
+    if (!in_bounds(m.x(), m.y()) || grid_[m.x()][m.y()] != m.symbol()) return false;
+    grid_[m.x()][m.y()] = BLANK;
+    --n_moves_;
+    return true;
+}
+
+bool PyramidBoard::is_win(char s) const {
+    static const int lines[7][3][2] = {
+        {{0,0},{1,0},{2,0}},            // left edge
+        {{0,0},{1,1},{2,2}},            // middle column
+        {{0,0},{1,2},{2,4}},            // right edge
+        {{1,0},{1,1},{1,2}},            // row 1
+        {{2,0},{2,1},{2,2}},            // row 2 (three windows)
+        {{2,1},{2,2},{2,3}},
+        {{2,2},{2,3},{2,4}},
+    };
+    for (const auto& line : lines)
+        if (grid_[line[0][0]][line[0][1]] == s && grid_[line[1][0]][line[1][1]] == s &&
+            grid_[line[2][0]][line[2][1]] == s) return true;
+    return false;
+}
+
+bool PyramidBoard::is_draw(char s) const { return n_moves_ == 9 && !is_win(s); }
+
+std::vector<Move<char>> PyramidBoard::get_valid_moves(char s) const {
+    std::vector<Move<char>> v;
+    for (int r = 0; r < rows_; ++r)
+        for (int c = 0; c < cols_; ++c)
+            if (grid_[r][c] == BLANK) v.emplace_back(r, c, s);
+    return v;
+}
+
+std::unique_ptr<Board<char>> PyramidBoard::clone() const { return std::make_unique<PyramidBoard>(*this); }
+
+std::vector<std::vector<std::string>> PyramidBoard::get_display_matrix() const {
+    std::vector<std::vector<std::string>> m(rows_, std::vector<std::string>(cols_));
+    for (int i = 0; i < rows_; ++i)
+        for (int j = 0; j < cols_; ++j)
+            m[i][j] = grid_[i][j] == OUTSIDE ? " " : grid_[i][j] == BLANK ? "." : std::string(1, grid_[i][j]);
+    return m;
+}
